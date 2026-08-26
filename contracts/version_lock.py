@@ -21,7 +21,6 @@ MAX_TAG_LEN = 100
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _ANY_SEMVER_RE = re.compile(r"\d+\.\d+\.\d+")
-_PACKAGE_JSON_VERSION_RE = re.compile(r'"version"\s*:\s*"(\d+\.\d+\.\d+)"')
 
 
 @gl.evm.contract_interface
@@ -95,12 +94,32 @@ def _parse_readme_version(text: str) -> str:
 
 def _parse_manifest_version(text: str) -> str:
     """
-    Value of package.json's top-level "version" key specifically (not the
-    first X.Y.Z substring anywhere in the file) so a version string inside
-    a dependency entry can't be mistaken for the package's own version.
+    Value of package.json's top-level "version" key, read structurally via
+    json.loads — not a regex search over the raw text. A regex anchored to
+    the literal `"version":` substring (even one requiring the exact key
+    name) still can't distinguish "top-level" from "nested": a version key
+    inside any sub-object (engines, a workspace/monorepo entry, a custom
+    config block, ...) that happens to appear earlier in the byte stream
+    than the real top-level key is indistinguishable to a regex, which has
+    no concept of JSON structure. json.loads reads the document as a tree,
+    so only the top-level "version" key is ever visible to this code path,
+    regardless of what's nested elsewhere or how the file is laid out.
+    Malformed JSON, a non-dict top level, a missing/non-string "version",
+    or a value not shaped like X.Y.Z all return "" (INSUFFICIENT), same as
+    any other unparseable body -- never a crash.
     """
-    m = _PACKAGE_JSON_VERSION_RE.search(text)
-    return m.group(1) if m is not None else ""
+    try:
+        data = json.loads(text)
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    version = data.get("version")
+    if not isinstance(version, str):
+        return ""
+    if _ANY_SEMVER_RE.fullmatch(version) is None:
+        return ""
+    return version
 
 
 def _derive_outcome(readme_ver: str, manifest_ver: str, tag_manifest_ver: str) -> str:

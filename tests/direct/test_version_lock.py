@@ -189,16 +189,18 @@ def test_unknown_claim_id_rejected(direct_vm, direct_deploy, direct_alice):
 
 # --- Adversarial: package.json version-field targeting ---
 #
-# The naive approach ("first X.Y.Z substring anywhere in the file") is
-# exploitable against package.json specifically: a malicious repo owner can
-# place a decoy dependency version ahead of the real "version" field so a
-# generic regex reports the decoy instead of the package's own version. This
-# would let a PASS get stored even though the package's actual declared
-# version differs from what the README advertises.
-#
-# We guard against this for package.json (a fixed, parseable schema) by
-# matching the "version" key specifically, not the first semver-shaped
-# substring. This test proves the decoy does NOT fool the implementation.
+# History: v1 originally used a generic "first X.Y.Z substring anywhere in
+# the file" regex, exploitable by a decoy dependency pin placed before the
+# real "version" field. That was fixed with a regex targeted at the literal
+# "version" key. A steward later pointed out that fix was still incomplete:
+# a regex anchored to the "version" key text has no concept of "top-level"
+# vs "nested" — a version key inside any sub-object (engines, a
+# workspace/monorepo entry, a custom config block, ...) appearing earlier
+# in the raw bytes than the real top-level key would still be misread. The
+# current parser uses json.loads and reads only the top-level "version" key
+# structurally, which closes both classes of gap at once. This test proves
+# the dependency-decoy shape (the original gap) still doesn't fool the
+# current parser.
 def test_adversarial_package_json_decoy_version_is_not_used(direct_vm, direct_deploy, direct_alice, direct_bob):
     contract = direct_deploy(CONTRACT)
     claim_id = _create_claim(direct_vm, contract, direct_alice, direct_bob)
@@ -225,9 +227,10 @@ def test_adversarial_package_json_decoy_version_is_not_used(direct_vm, direct_de
 
 def test_adversarial_package_json_decoy_would_have_fooled_naive_regex(direct_vm, direct_deploy, direct_alice, direct_bob):
     """
-    Demonstrates the vulnerability directly: a naive "first X.Y.Z anywhere"
-    regex applied to the same decoy body extracts the wrong value. This is
-    the failing case the targeted "version"-key regex above fixes.
+    Demonstrates the original vulnerability directly: a naive "first X.Y.Z
+    anywhere" regex applied to the dependency-decoy body extracts the wrong
+    value. This is the failing case the (now-retired) targeted "version"-key
+    regex fixed, before it was itself replaced by json.loads parsing.
     """
     import re
 
@@ -238,4 +241,81 @@ def test_adversarial_package_json_decoy_would_have_fooled_naive_regex(direct_vm,
     assert naive_match.group(0) == "9.9.9"  # naive approach: wrong answer
 
     targeted_match = re.search(r'"version"\s*:\s*"(\d+\.\d+\.\d+)"', decoy_manifest)
-    assert targeted_match.group(1) == "1.4.2"  # our approach: correct answer
+    assert targeted_match.group(1) == "1.4.2"  # the old targeted-regex fix: correct here
+
+
+# --- Steward-identified gap: a NESTED "version" key, not just a decoy value ---
+#
+# The dependency-decoy above uses a key named "left-pad", never "version" —
+# so the old targeted regex ("version"\s*:\s*"...") was never actually
+# tested against another literal "version" key nested somewhere else in the
+# document. This is that exact scenario: a "version" key inside a nested
+# sub-object ("engines"."someTool") appears earlier in the raw text than
+# the real top-level "version" key, with a different value.
+def test_adversarial_nested_version_key_would_have_fooled_targeted_regex(direct_vm, direct_deploy, direct_alice, direct_bob):
+    """
+    Proves the gap the steward flagged: the old targeted "version"-key
+    regex has no concept of JSON structure, so a nested "version" key
+    appearing first in the byte stream fools it exactly like the original
+    naive regex was fooled by any decoy number.
+    """
+    import re
+
+    nested_manifest = (
+        '{"name": "demo", "engines": {"node": ">=18", "someTool": {"version": "9.9.9"}}, "version": "1.4.2"}'
+    )
+    old_targeted_match = re.search(r'"version"\s*:\s*"(\d+\.\d+\.\d+)"', nested_manifest)
+    assert old_targeted_match.group(1) == "9.9.9"  # old targeted regex: wrong answer (the gap)
+
+    import json as _json
+    structural_version = _json.loads(nested_manifest).get("version")
+    assert structural_version == "1.4.2"  # json.loads: correct answer
+
+
+def test_adversarial_nested_version_key_not_used(direct_vm, direct_deploy, direct_alice, direct_bob):
+    """
+    Runs the exact nested-version-key scenario through the actual contract
+    and proves the current json.loads-based parser extracts the top-level
+    "1.4.2", not the nested "9.9.9" -- the steward's scenario, closed.
+    """
+    contract = direct_deploy(CONTRACT)
+    claim_id = _create_claim(direct_vm, contract, direct_alice, direct_bob)
+
+    nested_manifest = (
+        '{"name": "demo", "engines": {"node": ">=18", "someTool": {"version": "9.9.9"}}, "version": "1.4.2"}'
+    )
+
+    mock_raw_file(direct_vm, OWNER, REPO, COMMIT_SHA, "README.md", 200, "version 1.4.2")
+    mock_raw_file(direct_vm, OWNER, REPO, COMMIT_SHA, "package.json", 200, nested_manifest)
+    mock_raw_file(direct_vm, OWNER, REPO, TAG, "package.json", 200, nested_manifest)
+
+    direct_vm.sender = direct_alice
+    contract.resolve_claim(claim_id)
+
+    claim = contract.get_claim(claim_id)
+    assert claim["manifest_ver"] == "1.4.2"
+    assert claim["tag_manifest_ver"] == "1.4.2"
+    assert claim["outcome"] == "PASS"
+
+
+def test_malformed_package_json_is_insufficient_not_a_crash(direct_vm, direct_deploy, direct_alice, direct_bob):
+    """
+    A package.json fetch that returns a 200 with a body that isn't valid
+    JSON at all (truncated, corrupted, or simply not JSON) never crashed
+    the old regex approach -- a regex search just finds no match. json.loads
+    can raise, so this must be caught explicitly and treated as
+    INSUFFICIENT, same as any other unparseable body.
+    """
+    contract = direct_deploy(CONTRACT)
+    claim_id = _create_claim(direct_vm, contract, direct_alice, direct_bob)
+
+    mock_raw_file(direct_vm, OWNER, REPO, COMMIT_SHA, "README.md", 200, "version 1.4.2")
+    mock_raw_file(direct_vm, OWNER, REPO, COMMIT_SHA, "package.json", 200, '{"name": "demo", "version": ')
+    mock_raw_file(direct_vm, OWNER, REPO, TAG, "package.json", 200, '{"version": "1.4.2"}')
+
+    direct_vm.sender = direct_alice
+    contract.resolve_claim(claim_id)  # must not raise
+
+    claim = contract.get_claim(claim_id)
+    assert claim["outcome"] == "INSUFFICIENT"
+    assert claim["manifest_ver"] == ""

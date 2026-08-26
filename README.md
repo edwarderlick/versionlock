@@ -99,27 +99,77 @@ The naive approach — "take the first `X.Y.Z`-shaped substring anywhere in
 the file" — is exploitable against `package.json` specifically. A malicious
 repo owner could place a decoy version string (e.g. a pinned dependency)
 *before* the real `"version"` field, so a generic regex reports the decoy
-instead of the package's actual version. Since `package.json` has a fixed,
-parseable schema, this is fixed properly: the manifest parser matches the
-`"version"` key specifically (`"version"\s*:\s*"(\d+\.\d+\.\d+)"`), not the
-first semver-shaped substring in the file.
+instead of the package's actual version. The original fix targeted the
+`"version"` key specifically (`"version"\s*:\s*"(\d+\.\d+\.\d+)"`) instead
+of matching any semver-shaped substring.
 
-`tests/direct/test_version_lock.py` proves this two ways:
+`tests/direct/test_version_lock.py` proved this two ways:
 
 - `test_adversarial_package_json_decoy_would_have_fooled_naive_regex` shows
   the naive regex on a crafted `package.json` (a `"9.9.9"` dependency pin
   before the real `"version": "1.4.2"`) extracts the wrong value — the
   vulnerability, demonstrated directly, not just asserted away.
 - `test_adversarial_package_json_decoy_version_is_not_used` runs the same
-  crafted body through the actual contract and shows the targeted regex
-  extracts `1.4.2`, not `9.9.9`, and correctly resolves PASS.
+  crafted body through the contract and confirms the correct value is used.
 
-**`README.md` does not get the same fix, and that's a documented
-limitation, not an oversight.** There's no universal schema for where a
-README states its own version, so the parser takes the first `X.Y.Z`
-substring in the file. A malicious repo owner who controls the README could
-place a decoy version number before their real one to manipulate PASS/FAIL.
-This is real and unaddressed in v1 — see Limitations below.
+### Correction: that fix was itself incomplete — a steward caught it
+
+**This needs to be stated plainly rather than smoothed over: the
+targeted-regex fix above was wrong, or at least incomplete, and shipped
+that way.** A steward pointed out that a regex anchored to the literal
+`"version"` key text still has no concept of *structure* — no way to tell
+"this is the top-level key" from "this is a `version` key nested three
+levels down in some sub-object." A `package.json` with a nested `"version"`
+key (inside `engines`, a workspace/monorepo entry, a custom config block,
+anything) that happens to appear earlier in the raw byte stream than the
+real top-level key would be silently misread, exactly like the original
+naive-regex bug — just requiring a slightly more specific decoy shape. This
+was flagged by review, not caught by the test suite: the existing decoy
+test used a differently-named key (`"left-pad"`), so it never exercised the
+"another literal `version` key, just nested" case at all.
+
+Confirmed directly before touching any code:
+
+```python
+>>> import re
+>>> body = '{"name": "demo", "engines": {"node": ">=18", "someTool": {"version": "9.9.9"}}, "version": "1.4.2"}'
+>>> re.search(r'"version"\s*:\s*"(\d+\.\d+\.\d+)"', body).group(1)
+'9.9.9'   # wrong — the real top-level version is 1.4.2
+```
+
+**Fix:** stop pattern-matching text and parse the document structurally.
+`_parse_manifest_version` now does `json.loads(text)` and reads
+`data.get("version")` — a value nested anywhere else in the document is
+never even visible to this code path, regardless of byte order, because
+JSON parsing understands nesting and regex fundamentally doesn't. The
+parsed value is still validated against `^\d+\.\d+\.\d+$` before use, and
+malformed JSON, a non-dict top level, or a missing/non-string `"version"`
+key all fall through to `""` (→ `INSUFFICIENT`) rather than crashing —
+something the old regex never had to worry about, since a regex search
+that finds nothing just returns no match, while `json.loads` on a broken
+body raises.
+
+Two new tests prove the specific scenario the steward described, not just
+the fix in the abstract:
+
+- `test_adversarial_nested_version_key_would_have_fooled_targeted_regex`
+  reproduces the confirmation above as a test — the old targeted regex
+  gets `"9.9.9"`, `json.loads` gets the correct `"1.4.2"`.
+- `test_adversarial_nested_version_key_not_used` runs the exact nested-key
+  `package.json` through the actual contract and confirms `manifest_ver`
+  and `tag_manifest_ver` are both `"1.4.2"`, correctly resolving `PASS`.
+- `test_malformed_package_json_is_insufficient_not_a_crash` covers the
+  new failure mode this fix introduces (`json.loads` can raise where a
+  regex search couldn't) — a non-JSON body resolves `INSUFFICIENT`, not an
+  exception.
+
+**`README.md` does not get an equivalent structural fix, and that's a
+documented limitation, not an oversight.** There's no universal schema for
+where a README states its own version, so the parser still takes the first
+`X.Y.Z` substring in free text. A malicious repo owner who controls the
+README could place a decoy version number before their real one to
+manipulate PASS/FAIL. This is real and unaddressed in v1 — see Limitations
+below.
 
 ## A real payout bug, and how it's handled
 
@@ -205,7 +255,7 @@ Verified end-to-end on a fresh deployment — see "Live funding test" below.
 
 ## Tests (direct mode, mocked fetches)
 
-`tests/direct/test_version_lock.py`, 12 tests, all passing:
+`tests/direct/test_version_lock.py`, 15 tests, all passing:
 
 - All three versions match → PASS, recipient paid, funder not refunded
   (verified via a spy on the outgoing payout message — `EthSend`, the
@@ -223,7 +273,10 @@ Verified end-to-end on a fresh deployment — see "Live funding test" below.
 - `recompute_resolution` after resolution matches the stored outcome
   exactly, derived from stored versions only.
 - Unknown `claim_id` → rejected.
-- The two adversarial `package.json` tests described above.
+- The two dependency-decoy adversarial `package.json` tests described above.
+- The two nested-`version`-key adversarial tests (the steward-caught gap)
+  described above.
+- Non-JSON `package.json` body → INSUFFICIENT, not a crash.
 
 Run with:
 
@@ -321,3 +374,25 @@ payout has landed yet. In testing this took roughly 15–60 seconds after
 `resolve_claim` reached `FINALIZED`. A reviewer checking balances
 immediately after `resolve_claim` returns should not read "no change yet"
 as a bug — recheck after a short wait, the way this testing did.
+
+### Re-verification after the manifest-parser fix
+
+Redeployed at `0x6747df100b8969a27c35c53D2e70208eD4FEAE1F` after replacing
+the manifest regex with `json.loads` (see "Correction" above).
+`genlayer code` on the new address was checked immediately after deploy
+and confirmed the deployed bytecode actually contains the `json.loads`
+parser, not the retired regex.
+
+All three zero-funded scenarios were re-run against the *same*
+`versionlock-demo` repo, unchanged, since the fix only touches how the
+contract parses `package.json` — never the repo's actual content:
+
+| Case | Claim | Result |
+|---|---|---|
+| PASS | `claim-0` | `outcome: PASS`, all three version fields `"1.4.2"` |
+| FAIL | `claim-1` | `outcome: FAIL`, `readme_ver: "1.5.0"` vs `manifest_ver/tag_manifest_ver: "1.4.9"` |
+| INSUFFICIENT | `claim-2` | `outcome: INSUFFICIENT`, all three version fields empty |
+
+All three matched the original results exactly. Nothing about this
+re-test went differently than expected — no CLI quirks, no transient
+validator errors, no surprises.
