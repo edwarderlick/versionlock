@@ -12,6 +12,30 @@ and it's a genuinely different primitive from this account's four prior
 submissions (Ironclad, ProofReader, Concord, FairSplit), which were all
 either LLM judgment on submitted prose or numeric estimation.
 
+## Deployment & Evidence
+
+- **Current live contract (submit this one):**
+  `0x6747df100b8969a27c35c53D2e70208eD4FEAE1F` — studionet, `json.loads`
+  manifest parser, post steward-feedback fix.
+- **GitHub repo:** https://github.com/edwarderlick/versionlock
+- **HEAD commit:** `f7d12a5840032b74df7c31f658f5fa3db30ea64e` — this fixes a
+  gap a steward caught in the manifest-version parser; see "Correction:
+  that fix was itself incomplete" below for the full writeup.
+- **GenLayer Studio:** https://studio.genlayer.com/?import-contract=0x6747df100b8969a27c35c53D2e70208eD4FEAE1F
+- **GenLayer Explorer:** https://explorer-studio.genlayer.com/address/0x6747df100b8969a27c35c53D2e70208eD4FEAE1F
+- **Demo/fixture repo used for live testing:** https://github.com/edwarderlick/versionlock-demo
+
+### Superseded addresses — do not use
+
+- `0x09c829903F89936EC9eE7a6D7AD588AEE4ab0245` — original deployment.
+  Retired: paid out via the IC-to-IC `emit_transfer` path, which silently
+  fails against a plain wallet address. See "A real payout bug" below. 1
+  GEN is stuck in this contract as evidence and is not recoverable.
+- `0x17a7E9B40a9eBc24887ddD118f190d0d554d811C` — payout bug fixed, manifest
+  parsing still on the vulnerable targeted-regex approach. Retired after a
+  steward identified the nested-`version`-key gap in that regex; see
+  "Correction: that fix was itself incomplete" below.
+
 ## What it checks
 
 `create_claim(owner, repo, commit_sha, tag, recipient)` opens an escrow
